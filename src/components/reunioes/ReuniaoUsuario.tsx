@@ -1,8 +1,8 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent } from '@/components/ui/card';
 import { Calendar } from '@/components/ui/calendar';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -12,8 +12,12 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { CalendarIcon, Send, Clock, MapPin, Monitor, Edit, CheckCircle, AlertTriangle, Phone, History, ChevronLeft, ChevronRight, Search, User } from 'lucide-react';
-import { format, isAfter, parse, isToday, isBefore } from 'date-fns';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import {
+  CalendarIcon, Send, Clock, MapPin, Monitor, Edit, CheckCircle, AlertTriangle,
+  Phone, History, ChevronLeft, ChevronRight, Search, User, Plus, ChevronDown,
+} from 'lucide-react';
+import { format, isAfter, isToday, isBefore, startOfToday, isSameDay, addDays } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
@@ -44,8 +48,7 @@ const LINK_PLATFORMS = [
 
 const MIN_TIME = '07:30';
 const MAX_TIME = '17:00';
-
-const USER_ITEMS_PER_PAGE = 6;
+const HISTORY_PER_PAGE = 6;
 
 interface ExistingMeeting {
   id?: string;
@@ -73,19 +76,19 @@ interface UserMeeting {
   theme?: string | null;
 }
 
+const getMeetingDate = (dateStr: string) => new Date(dateStr + 'T00:00:00');
+
 const isMeetingOverdue = (meeting: UserMeeting) => {
   if (meeting.status !== 'em_uso') return false;
   const now = new Date();
-  const meetingDate = new Date(meeting.meeting_date + 'T00:00:00');
+  const meetingDate = getMeetingDate(meeting.meeting_date);
   const [endH, endM] = meeting.end_time.split(':').map(Number);
   const endDateTime = new Date(meetingDate);
   endDateTime.setHours(endH, endM, 0, 0);
   return isAfter(now, endDateTime);
 };
 
-const isTimeInRange = (time: string) => {
-  return time >= MIN_TIME && time <= MAX_TIME;
-};
+const isTimeInRange = (time: string) => time >= MIN_TIME && time <= MAX_TIME;
 
 const isTimePassed = (time: string, selectedDate: Date | undefined) => {
   if (!selectedDate || !isToday(selectedDate)) return false;
@@ -99,6 +102,15 @@ const isTimePassed = (time: string, selectedDate: Date | undefined) => {
 const ReuniaoUsuario = () => {
   const { user } = useAuth();
   const { toast } = useToast();
+
+  // Dialog / collapsibles
+  const [newMeetingOpen, setNewMeetingOpen] = useState(false);
+  const [scheduledOpen, setScheduledOpen] = useState(true);
+  const [overdueOpen, setOverdueOpen] = useState(true);
+  const [todayOpen, setTodayOpen] = useState(true);
+  const [upcomingOpen, setUpcomingOpen] = useState(true);
+
+  // Form state
   const [date, setDate] = useState<Date>();
   const [startTime, setStartTime] = useState('');
   const [endTime, setEndTime] = useState('');
@@ -110,20 +122,17 @@ const ReuniaoUsuario = () => {
   const [linkPlatform, setLinkPlatform] = useState('');
   const [linkCreator, setLinkCreator] = useState('');
   const [existingMeetings, setExistingMeetings] = useState<ExistingMeeting[]>([]);
-  const [myMeetings, setMyMeetings] = useState<UserMeeting[]>([]);
-  const [myHistory, setMyHistory] = useState<UserMeeting[]>([]);
   const [myAwaiting, setMyAwaiting] = useState<UserMeeting[]>([]);
+  const [myHistory, setMyHistory] = useState<UserMeeting[]>([]);
   const [allActiveMeetings, setAllActiveMeetings] = useState<UserMeeting[]>([]);
   const [loading, setLoading] = useState(false);
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [customStartTime, setCustomStartTime] = useState('');
   const [customEndTime, setCustomEndTime] = useState('');
 
-  // Pagination
-  const [myMeetingsPage, setMyMeetingsPage] = useState(1);
+  // History pagination
   const [historyPage, setHistoryPage] = useState(1);
   const [historySearch, setHistorySearch] = useState('');
-  const HISTORY_PER_PAGE = 6;
 
   // Edit state
   const [editDialogOpen, setEditDialogOpen] = useState(false);
@@ -156,11 +165,10 @@ const ReuniaoUsuario = () => {
       .from('meetings')
       .select('*')
       .eq('status', 'em_uso')
-      .order('meeting_date', { ascending: true });
+      .order('meeting_date', { ascending: true })
+      .order('start_time', { ascending: true });
 
     if (meetings) {
-      // Filter out "Outro Local" from active meetings display
-      const fixedMeetings = meetings.filter(m => FIXED_LOCATIONS.includes(m.location));
       const [namesRes, eqRes] = await Promise.all([
         supabase.rpc('get_meeting_user_names'),
         supabase.from('meeting_equipment').select('meeting_id, equipment'),
@@ -173,7 +181,7 @@ const ReuniaoUsuario = () => {
         eqMap.set(e.meeting_id, arr);
       });
 
-      const enriched: UserMeeting[] = fixedMeetings.map(m => ({
+      const enriched: UserMeeting[] = meetings.map(m => ({
         ...m,
         equipment: eqMap.get(m.id) || [],
         user_name: profileMap.get(m.user_id) || 'Desconhecido',
@@ -213,8 +221,7 @@ const ReuniaoUsuario = () => {
         equipment: eqMap.get(m.id) || [],
         theme: (m as any).theme || null,
       }));
-      
-      setMyMeetings(enriched.filter(m => m.status === 'em_uso'));
+
       setMyAwaiting(enriched.filter(m => m.status === 'finalizado'));
       setMyHistory(enriched.filter(m => m.status === 'devolvido'));
     }
@@ -278,22 +285,6 @@ const ReuniaoUsuario = () => {
     return selected;
   };
 
-  const handleCustomStartTimeChange = (value: string) => {
-    setCustomStartTime(value);
-    setStartTime('');
-    if (value && /^\d{2}:\d{2}$/.test(value) && !isTimeInRange(value)) {
-      toast({ title: 'Horário fora do intervalo permitido (07:30 - 17:00)', variant: 'destructive' });
-    }
-  };
-
-  const handleCustomEndTimeChange = (value: string) => {
-    setCustomEndTime(value);
-    setEndTime('');
-    if (value && /^\d{2}:\d{2}$/.test(value) && !isTimeInRange(value)) {
-      toast({ title: 'Horário fora do intervalo permitido (07:30 - 17:00)', variant: 'destructive' });
-    }
-  };
-
   const handleSubmit = async () => {
     const effectiveStart = getEffectiveTime(startTime, customStartTime);
     const effectiveEnd = getEffectiveTime(endTime, customEndTime);
@@ -302,44 +293,34 @@ const ReuniaoUsuario = () => {
       toast({ title: 'Preencha todos os campos obrigatórios', variant: 'destructive' });
       return;
     }
-
     if (!theme.trim()) {
       toast({ title: 'Informe o Tema da Reunião', variant: 'destructive' });
       return;
     }
-
     if (!ramal.trim()) {
       toast({ title: 'Informe o Ramal', variant: 'destructive' });
       return;
     }
-
     if (!isTimeInRange(effectiveStart) || !isTimeInRange(effectiveEnd)) {
       toast({ title: 'Horário deve estar entre 07:30 e 17:00', variant: 'destructive' });
       return;
     }
-
     if (effectiveStart >= effectiveEnd) {
       toast({ title: 'Horário de término deve ser após o início', variant: 'destructive' });
       return;
     }
-
-    // Check past time for today
     if (isTimePassed(effectiveStart, date)) {
       toast({ title: 'Não é possível agendar reuniões em horários que já passaram.', variant: 'destructive' });
       return;
     }
-
-    // Only validate conflict for fixed locations
     if (FIXED_LOCATIONS.includes(location) && !isLocationAvailable(location, effectiveStart, effectiveEnd, date)) {
       toast({ title: 'Conflito de horário! Já existe uma reunião neste local e horário.', variant: 'destructive' });
       return;
     }
-
     if (selectedEquipment.length === 0) {
       toast({ title: 'Selecione pelo menos uma opção de equipamento', variant: 'destructive' });
       return;
     }
-
     if (selectedEquipment.includes('link_reuniao') && !linkPlatform) {
       toast({ title: 'Selecione a plataforma do link de reunião', variant: 'destructive' });
       return;
@@ -372,6 +353,7 @@ const ReuniaoUsuario = () => {
       setDate(undefined); setStartTime(''); setEndTime(''); setCustomStartTime(''); setCustomEndTime('');
       setLocation(''); setSelectedEquipment([]); setOtherDescription(''); setRamal('');
       setLinkPlatform(''); setLinkCreator(''); setTheme('');
+      setNewMeetingOpen(false);
       fetchExistingMeetings(); fetchMyMeetings(); fetchAllActiveMeetings();
     } catch (err: any) {
       toast({ title: 'Erro ao enviar solicitação', description: err.message, variant: 'destructive' });
@@ -380,15 +362,12 @@ const ReuniaoUsuario = () => {
     }
   };
 
-  const handleFinalize = async (meetingId: string) => {
-    const meeting = myMeetings.find(m => m.id === meetingId);
-    const isSemEquipamentos = meeting && (
-      meeting.equipment.length === 0 ||
-      (meeting.equipment.length === 1 && meeting.equipment[0] === 'sem_equipamentos')
-    );
+  const handleFinalize = async (meeting: UserMeeting) => {
+    const isSemEquipamentos = meeting.equipment.length === 0 ||
+      (meeting.equipment.length === 1 && meeting.equipment[0] === 'sem_equipamentos');
     const newStatus = isSemEquipamentos ? 'devolvido' : 'finalizado';
 
-    const { error } = await supabase.from('meetings').update({ status: newStatus }).eq('id', meetingId);
+    const { error } = await supabase.from('meetings').update({ status: newStatus }).eq('id', meeting.id);
     if (error) {
       toast({ title: 'Erro ao finalizar reunião', variant: 'destructive' });
     } else {
@@ -399,7 +378,7 @@ const ReuniaoUsuario = () => {
 
   const openEditDialog = (meeting: UserMeeting) => {
     setEditingMeeting(meeting);
-    setEditDate(new Date(meeting.meeting_date + 'T00:00:00'));
+    setEditDate(getMeetingDate(meeting.meeting_date));
     setEditStartTime(meeting.start_time);
     setEditEndTime(meeting.end_time);
     setEditLocation(meeting.location);
@@ -419,7 +398,6 @@ const ReuniaoUsuario = () => {
       toast({ title: 'Horário de término deve ser após o início', variant: 'destructive' });
       return;
     }
-
     if (isTimePassed(editStartTime, editDate) || isTimePassed(editEndTime, editDate)) {
       toast({ title: 'Não é possível selecionar um horário que já passou.', variant: 'destructive' });
       return;
@@ -465,216 +443,346 @@ const ReuniaoUsuario = () => {
   const effectiveStartForDisplay = getEffectiveTime(startTime, customStartTime);
   const effectiveEndForDisplay = getEffectiveTime(endTime, customEndTime);
 
-  // Pagination for my meetings
-  const myMeetingsTotalPages = Math.max(1, Math.ceil(myMeetings.length / USER_ITEMS_PER_PAGE));
-  const myMeetingsPaginated = myMeetings.slice((myMeetingsPage - 1) * USER_ITEMS_PER_PAGE, myMeetingsPage * USER_ITEMS_PER_PAGE);
+  const today = startOfToday();
+  const tomorrow = addDays(today, 1);
+  const overdueMeetings  = allActiveMeetings.filter(m => isBefore(getMeetingDate(m.meeting_date), today));
+  const todayMeetings    = allActiveMeetings.filter(m => isSameDay(getMeetingDate(m.meeting_date), today));
+  const upcomingMeetings = allActiveMeetings.filter(m => isAfter(getMeetingDate(m.meeting_date), today));
+
+  const renderMeetingCard = (m: UserMeeting) => {
+    const overdue = isMeetingOverdue(m);
+    const isMine = m.user_id === user?.id;
+    return (
+      <Card key={m.id} className={cn('border-border transition-all', overdue ? 'bg-warning/10 border-warning/50' : 'bg-card glow-card')}>
+        <CardContent className="p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-medium text-foreground flex items-center gap-2">
+              {overdue && <AlertTriangle className="w-4 h-4 text-warning animate-pulse" />}
+              {format(getMeetingDate(m.meeting_date), 'dd/MM/yyyy')}
+            </span>
+            <Badge variant="default">Em Uso</Badge>
+          </div>
+          {m.theme && <p className="text-xs text-primary font-medium">Tema: {m.theme}</p>}
+          <div className="flex items-center gap-4 text-sm text-muted-foreground flex-wrap">
+            <span className="flex items-center gap-1"><Clock className="w-3 h-3 text-white" /> {m.start_time} - {m.end_time}</span>
+            <span className="flex items-center gap-1"><MapPin className="w-3 h-3" /> {m.location}</span>
+          </div>
+          {m.user_name && (
+            <p className="text-xs text-muted-foreground flex items-center gap-1">
+              <User className="w-3 h-3" /> Solicitante: <span className="text-foreground font-medium">{m.user_name}</span>
+            </p>
+          )}
+          {m.ramal && (
+            <p className="text-xs text-muted-foreground flex items-center gap-1">
+              <Phone className="w-3 h-3" /> Ramal: <span className="text-foreground font-medium">{m.ramal}</span>
+            </p>
+          )}
+          <div className="flex flex-wrap gap-1">
+            {m.equipment.map(eq => <Badge key={eq} variant="outline" className="text-xs">{getEquipmentLabel(eq)}</Badge>)}
+          </div>
+          {m.link_platform && (
+            <p className="text-xs text-muted-foreground">
+              Plataforma: {m.link_platform.toUpperCase()}{m.link_creator && ` — Responsável: ${m.link_creator}`}
+            </p>
+          )}
+          {isMine && (
+            <div className="flex gap-2 pt-2 border-t border-border">
+              <Button size="sm" variant="outline" onClick={() => openEditDialog(m)}>
+                <Edit className="w-3 h-3 mr-1" /> Editar
+              </Button>
+              <Button size="sm" variant="warning" onClick={() => handleFinalize(m)}>
+                <CheckCircle className="w-3 h-3 mr-1" /> Finalizar Reunião
+              </Button>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    );
+  };
+
+  // ---- Estado vazio: Hoje ----
+  const renderTodayEmpty = () => (
+    <div className="rounded-lg border border-border bg-card p-6 flex items-center justify-between gap-6 flex-wrap">
+      <div className="space-y-1.5 min-w-0">
+        <p className="text-sm text-muted-foreground flex items-center gap-2">
+          <CalendarIcon className="w-4 h-4 text-primary" />
+          Reuniões de hoje
+        </p>
+        <p className="text-xl font-bold text-foreground">Nenhuma reunião hoje</p>
+      </div>
+      <div className="rounded-lg border border-border bg-secondary/30 px-4 py-2 text-right shrink-0">
+        <p className="text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">Hoje</p>
+        <p className="text-base font-bold text-foreground">{format(today, 'dd/MM/yyyy')}</p>
+      </div>
+    </div>
+  );
+
+  const renderUpcomingEmpty = () => (
+    <div className="rounded-lg border border-border bg-card p-6 space-y-4">
+      <div className="flex items-center justify-between gap-6 flex-wrap">
+        <div className="space-y-1.5 min-w-0">
+          <p className="text-sm text-muted-foreground flex items-center gap-2">
+            <CalendarIcon className="w-4 h-4 text-primary" />
+            Próximas reuniões
+          </p>
+          <p className="text-xl font-bold text-foreground">Nenhuma reunião futura cadastrada</p>
+          <p className="text-sm text-muted-foreground">Acompanhe os próximos compromissos já registrados, em ordem cronológica.</p>
+        </div>
+        <div className="rounded-lg border border-border bg-secondary/30 px-4 py-2 text-right shrink-0">
+          <p className="text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">A partir de</p>
+          <p className="text-base font-bold text-foreground">{format(tomorrow, 'dd/MM/yyyy')}</p>
+        </div>
+      </div>
+      <div className="rounded-lg border border-dashed border-border p-4">
+        <p className="text-sm text-muted-foreground">Cadastre uma reunião com data futura para que ela apareça neste quadro.</p>
+      </div>
+    </div>
+  );
 
   return (
     <div className="space-y-6">
-      <Card className="border-border bg-card">
-        <CardHeader>
-          <CardTitle className="text-foreground flex items-center gap-2">
-            <CalendarIcon className="w-5 h-5 text-primary" />
-            Nova Solicitação de Reunião
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-6">
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="space-y-2">
-              <Label>Data da Reunião</Label>
-              <Popover open={calendarOpen} onOpenChange={setCalendarOpen}>
-                <PopoverTrigger asChild>
-                  <Button variant="outline" className={cn('w-full justify-start text-left font-normal', !date && 'text-muted-foreground')}>
-                    <CalendarIcon className="mr-2 h-4 w-4" />
-                    {date ? format(date, 'dd/MM/yyyy') : 'Selecione a data'}
-                  </Button>
-                </PopoverTrigger>
-                <PopoverContent className="w-auto p-0" align="start">
-                  <Calendar mode="single" selected={date} onSelect={(d) => { setDate(d); setCalendarOpen(false); }} disabled={(d) => d < new Date(new Date().setHours(0,0,0,0))} locale={ptBR} className="p-3 pointer-events-auto" />
-                </PopoverContent>
-              </Popover>
-            </div>
-
-            <div className="space-y-2">
-              <Label>Horário Início</Label>
-              <Select value={startTime} onValueChange={(v) => { setStartTime(v); setCustomStartTime(''); }}>
-                <SelectTrigger className="w-full"><SelectValue placeholder="Início" /></SelectTrigger>
-                <SelectContent>
-                  {TIME_SLOTS.map(t => {
-                    const taken = location && FIXED_LOCATIONS.includes(location) ? isTimeSlotTaken(t, location) : false;
-                    const passed = isTimePassed(t, date);
-                    return (
-                      <SelectItem key={t} value={t} disabled={taken || passed}>
-                        <span className="flex items-center gap-2">
-                          {t}
-                          {taken && <span className="text-destructive text-xs">Indisponível</span>}
-                          {passed && !taken && <span className="text-muted-foreground text-xs">Passado</span>}
-                        </span>
-                      </SelectItem>
-                    );
-                  })}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-2">
-              <Label>Horário Término</Label>
-              <Select value={endTime} onValueChange={(v) => { setEndTime(v); setCustomEndTime(''); }}>
-                <SelectTrigger className="w-full"><SelectValue placeholder="Término" /></SelectTrigger>
-                <SelectContent>
-                  {TIME_SLOTS.map(t => {
-                    const effectiveStart = getEffectiveTime(startTime, customStartTime);
-                    const taken = location && FIXED_LOCATIONS.includes(location) ? isTimeSlotTaken(t, location) : false;
-                    return (
-                      <SelectItem key={t} value={t} disabled={taken || (!!effectiveStart && t <= effectiveStart)}>
-                        <span className="flex items-center gap-2">
-                          {t}
-                          {taken && <span className="text-destructive text-xs">Indisponível</span>}
-                        </span>
-                      </SelectItem>
-                    );
-                  })}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-2">
-              <Label>Local da Reunião</Label>
-              <Select value={location} onValueChange={setLocation}>
-                <SelectTrigger><SelectValue placeholder="Local" /></SelectTrigger>
-                <SelectContent>
-                  {LOCATIONS.map(loc => {
-                    const isFixed = FIXED_LOCATIONS.includes(loc);
-                    const available = isFixed ? isLocationAvailable(loc, effectiveStartForDisplay, effectiveEndForDisplay, date) : true;
-                    return (
-                      <SelectItem key={loc} value={loc} disabled={isFixed && !available}>
-                        <span className="flex items-center gap-2">
-                          {loc}
-                          {isFixed && !available && <span className="text-destructive text-xs font-semibold">Indisponível</span>}
-                        </span>
-                      </SelectItem>
-                    );
-                  })}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-
-          {/* Theme */}
-          <div className="space-y-2">
-            <Label>Tema da Reunião <span className="text-destructive">*</span></Label>
-            <Input value={theme} onChange={(e) => setTheme(e.target.value)} placeholder="Informe o tema da reunião..." className="max-w-md" />
-          </div>
-
-          {/* Ramal */}
-          <div className="space-y-2">
-            <Label className="flex items-center gap-2">
-              <Phone className="w-4 h-4 text-primary" />
-              Ramal <span className="text-destructive">*</span>
-            </Label>
-            <Input value={ramal} onChange={(e) => setRamal(e.target.value)} placeholder="Informe o ramal..." className="max-w-xs" />
-          </div>
-
-          {/* Equipment */}
-          <div className="space-y-3">
-            <Label className="flex items-center gap-2">
-              <Monitor className="w-4 h-4 text-primary" />
-              Escolher Equipamento
-            </Label>
-            <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-              {EQUIPMENT_OPTIONS.map(eq => (
-                <div key={eq.id} className="flex items-center space-x-2">
-                  <Checkbox id={eq.id} checked={selectedEquipment.includes(eq.id)} onCheckedChange={() => handleEquipmentToggle(eq.id)} />
-                  <label htmlFor={eq.id} className="text-sm font-medium text-foreground cursor-pointer">{eq.label}</label>
-                </div>
-              ))}
-            </div>
-
-            {selectedEquipment.includes('link_reuniao') && (
-              <div className="ml-6 space-y-3 p-3 rounded-lg border border-border bg-secondary/20">
-                <Label className="text-sm">Plataforma do Link:</Label>
-                <div className="flex gap-4">
-                  {LINK_PLATFORMS.map(p => (
-                    <div key={p.id} className="flex items-center space-x-2">
-                      <Checkbox id={`link-${p.id}`} checked={linkPlatform === p.id} onCheckedChange={() => setLinkPlatform(linkPlatform === p.id ? '' : p.id)} />
-                      <label htmlFor={`link-${p.id}`} className="text-sm font-medium text-foreground cursor-pointer">{p.label}</label>
-                    </div>
-                  ))}
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-sm">Quem vai criar o link?</Label>
-                  <Textarea placeholder="Informe quem será responsável por criar o link..." value={linkCreator} onChange={(e) => setLinkCreator(e.target.value)} />
-                </div>
-              </div>
-            )}
-          </div>
-
-          <Button onClick={handleSubmit} disabled={loading} className="w-full md:w-auto">
-            <Send className="w-4 h-4 mr-2" />
-            {loading ? 'Enviando...' : 'Enviar Solicitação'}
-          </Button>
-        </CardContent>
-      </Card>
-
-      {/* My meetings list */}
-      <div className="space-y-4">
-        <h2 className="text-lg font-semibold text-foreground">Minhas Solicitações</h2>
-        {myMeetings.length === 0 ? (
-          <p className="text-muted-foreground text-sm">Nenhuma solicitação encontrada.</p>
-        ) : (
-          <>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {myMeetingsPaginated.map(m => {
-                const overdue = isMeetingOverdue(m);
-                return (
-                  <Card key={m.id} className={cn('border-border transition-all', overdue ? 'bg-warning/10 border-warning/50' : 'bg-card glow-card')}>
-                    <CardContent className="p-4 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="text-sm font-medium text-foreground flex items-center gap-2">
-                          {overdue && <AlertTriangle className="w-4 h-4 text-warning animate-pulse" />}
-                          {format(new Date(m.meeting_date + 'T00:00:00'), 'dd/MM/yyyy')}
-                        </span>
-                        <Badge variant="default">Em Uso</Badge>
-                      </div>
-                      {m.theme && <p className="text-xs text-primary font-medium">Tema: {m.theme}</p>}
-                      <div className="flex items-center gap-4 text-sm text-muted-foreground">
-                        <span className="flex items-center gap-1"><Clock className="w-3 h-3 text-white" /> {m.start_time} - {m.end_time}</span>
-                        <span className="flex items-center gap-1"><MapPin className="w-3 h-3" /> {m.location}</span>
-                      </div>
-                      {m.ramal && <p className="text-xs text-muted-foreground flex items-center gap-1"><Phone className="w-3 h-3" /> Ramal: {m.ramal}</p>}
-                      <div className="flex flex-wrap gap-1">
-                        {m.equipment.map(eq => <Badge key={eq} variant="outline" className="text-xs">{getEquipmentLabel(eq)}</Badge>)}
-                      </div>
-                      {m.link_platform && (
-                        <p className="text-xs text-muted-foreground">
-                          Plataforma: {m.link_platform.toUpperCase()}{m.link_creator && ` — Responsável: ${m.link_creator}`}
-                        </p>
-                      )}
-                      {m.status === 'em_uso' && m.user_id === user?.id && (
-                        <div className="flex gap-2 pt-2 border-t border-border">
-                          <Button size="sm" variant="outline" onClick={() => openEditDialog(m)}><Edit className="w-3 h-3 mr-1" /> Editar</Button>
-                          <Button size="sm" variant="warning" onClick={() => handleFinalize(m.id)}><CheckCircle className="w-3 h-3 mr-1" /> Finalizar Reunião</Button>
-                        </div>
-                      )}
-                    </CardContent>
-                  </Card>
-                );
-              })}
-            </div>
-            {myMeetingsTotalPages > 1 && (
-              <div className="flex items-center justify-center gap-2 pt-2">
-                <Button variant="outline" size="sm" disabled={myMeetingsPage <= 1} onClick={() => setMyMeetingsPage(p => p - 1)}><ChevronLeft className="w-4 h-4" /></Button>
-                {Array.from({ length: myMeetingsTotalPages }, (_, i) => i + 1).map(p => (
-                  <Button key={p} variant={p === myMeetingsPage ? 'default' : 'outline'} size="sm" className="w-8 h-8 p-0" onClick={() => setMyMeetingsPage(p)}>{p}</Button>
-                ))}
-                <Button variant="outline" size="sm" disabled={myMeetingsPage >= myMeetingsTotalPages} onClick={() => setMyMeetingsPage(p => p + 1)}><ChevronRight className="w-4 h-4" /></Button>
-              </div>
-            )}
-          </>
-        )}
+      {/* Cabeçalho com botão "+" */}
+      <div className="flex items-center justify-between gap-4 flex-wrap">
+        <div>
+          <h1 className="text-2xl font-bold text-foreground">Reuniões</h1>
+          <p className="text-sm text-muted-foreground">Gerencie suas reuniões e visualize as agendadas</p>
+        </div>
+        <Button onClick={() => setNewMeetingOpen(true)}>
+          <Plus className="w-4 h-4 mr-2" /> Nova Solicitação
+        </Button>
       </div>
 
-      {/* Awaiting return meetings */}
+      {/* ---- Modal: Nova Solicitação ---- */}
+      <Dialog open={newMeetingOpen} onOpenChange={setNewMeetingOpen}>
+        <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <CalendarIcon className="w-5 h-5 text-primary" />
+              Nova Solicitação de Reunião
+            </DialogTitle>
+          </DialogHeader>
+
+          <div className="space-y-6 pt-2">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="space-y-2">
+                <Label>Data da Reunião</Label>
+                <Popover open={calendarOpen} onOpenChange={setCalendarOpen}>
+                  <PopoverTrigger asChild>
+                    <Button variant="outline" className={cn('w-full justify-start text-left font-normal', !date && 'text-muted-foreground')}>
+                      <CalendarIcon className="mr-2 h-4 w-4" />
+                      {date ? format(date, 'dd/MM/yyyy') : 'Selecione a data'}
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent className="w-auto p-0" align="start">
+                    <Calendar mode="single" selected={date} onSelect={(d) => { setDate(d); setCalendarOpen(false); }} disabled={(d) => d < new Date(new Date().setHours(0,0,0,0))} locale={ptBR} className="p-3 pointer-events-auto" />
+                  </PopoverContent>
+                </Popover>
+              </div>
+
+              <div className="space-y-2">
+                <Label>Horário Início</Label>
+                <Select value={startTime} onValueChange={(v) => { setStartTime(v); setCustomStartTime(''); }}>
+                  <SelectTrigger className="w-full"><SelectValue placeholder="Início" /></SelectTrigger>
+                  <SelectContent>
+                    {TIME_SLOTS.map(t => {
+                      const taken = location && FIXED_LOCATIONS.includes(location) ? isTimeSlotTaken(t, location) : false;
+                      const passed = isTimePassed(t, date);
+                      return (
+                        <SelectItem key={t} value={t} disabled={taken || passed}>
+                          <span className="flex items-center gap-2">
+                            {t}
+                            {taken && <span className="text-destructive text-xs">Indisponível</span>}
+                            {passed && !taken && <span className="text-muted-foreground text-xs">Passado</span>}
+                          </span>
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-2">
+                <Label>Horário Término</Label>
+                <Select value={endTime} onValueChange={(v) => { setEndTime(v); setCustomEndTime(''); }}>
+                  <SelectTrigger className="w-full"><SelectValue placeholder="Término" /></SelectTrigger>
+                  <SelectContent>
+                    {TIME_SLOTS.map(t => {
+                      const effectiveStart = getEffectiveTime(startTime, customStartTime);
+                      const taken = location && FIXED_LOCATIONS.includes(location) ? isTimeSlotTaken(t, location) : false;
+                      return (
+                        <SelectItem key={t} value={t} disabled={taken || (!!effectiveStart && t <= effectiveStart)}>
+                          <span className="flex items-center gap-2">
+                            {t}
+                            {taken && <span className="text-destructive text-xs">Indisponível</span>}
+                          </span>
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-2">
+                <Label>Local da Reunião</Label>
+                <Select value={location} onValueChange={setLocation}>
+                  <SelectTrigger><SelectValue placeholder="Local" /></SelectTrigger>
+                  <SelectContent>
+                    {LOCATIONS.map(loc => {
+                      const isFixed = FIXED_LOCATIONS.includes(loc);
+                      const available = isFixed ? isLocationAvailable(loc, effectiveStartForDisplay, effectiveEndForDisplay, date) : true;
+                      return (
+                        <SelectItem key={loc} value={loc} disabled={isFixed && !available}>
+                          <span className="flex items-center gap-2">
+                            {loc}
+                            {isFixed && !available && <span className="text-destructive text-xs font-semibold">Indisponível</span>}
+                          </span>
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label>Tema da Reunião <span className="text-destructive">*</span></Label>
+              <Input value={theme} onChange={(e) => setTheme(e.target.value)} placeholder="Informe o tema da reunião..." className="max-w-md" />
+            </div>
+
+            <div className="space-y-2">
+              <Label className="flex items-center gap-2">
+                <Phone className="w-4 h-4 text-primary" />
+                Ramal <span className="text-destructive">*</span>
+              </Label>
+              <Input value={ramal} onChange={(e) => setRamal(e.target.value)} placeholder="Informe o ramal..." className="max-w-xs" />
+            </div>
+
+            <div className="space-y-3">
+              <Label className="flex items-center gap-2">
+                <Monitor className="w-4 h-4 text-primary" />
+                Escolher Equipamento
+              </Label>
+              <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                {EQUIPMENT_OPTIONS.map(eq => (
+                  <div key={eq.id} className="flex items-center space-x-2">
+                    <Checkbox id={`new-${eq.id}`} checked={selectedEquipment.includes(eq.id)} onCheckedChange={() => handleEquipmentToggle(eq.id)} />
+                    <label htmlFor={`new-${eq.id}`} className="text-sm font-medium text-foreground cursor-pointer">{eq.label}</label>
+                  </div>
+                ))}
+              </div>
+
+              {selectedEquipment.includes('link_reuniao') && (
+                <div className="ml-6 space-y-3 p-3 rounded-lg border border-border bg-secondary/20">
+                  <Label className="text-sm">Plataforma do Link:</Label>
+                  <div className="flex gap-4">
+                    {LINK_PLATFORMS.map(p => (
+                      <div key={p.id} className="flex items-center space-x-2">
+                        <Checkbox id={`new-link-${p.id}`} checked={linkPlatform === p.id} onCheckedChange={() => setLinkPlatform(linkPlatform === p.id ? '' : p.id)} />
+                        <label htmlFor={`new-link-${p.id}`} className="text-sm font-medium text-foreground cursor-pointer">{p.label}</label>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-sm">Quem vai criar o link?</Label>
+                    <Textarea placeholder="Informe quem será responsável por criar o link..." value={linkCreator} onChange={(e) => setLinkCreator(e.target.value)} />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-4 border-t">
+              <Button variant="outline" onClick={() => setNewMeetingOpen(false)}>Cancelar</Button>
+              <Button onClick={handleSubmit} disabled={loading}>
+                <Send className="w-4 h-4 mr-2" />
+                {loading ? 'Enviando...' : 'Enviar Solicitação'}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* ---- Reuniões Agendadas (collapsible, heading style) ---- */}
+      <Collapsible open={scheduledOpen} onOpenChange={setScheduledOpen}>
+        <CollapsibleTrigger asChild>
+          <button
+            type="button"
+            className="flex items-center gap-2 text-lg font-semibold text-foreground hover:text-primary transition-colors w-full text-left"
+          >
+            <ChevronDown className={cn('w-5 h-5 text-muted-foreground transition-transform', scheduledOpen && 'rotate-180')} />
+            <CalendarIcon className="w-5 h-5 text-primary" />
+            Reuniões Agendadas ({allActiveMeetings.length})
+          </button>
+        </CollapsibleTrigger>
+
+        <CollapsibleContent className="mt-4 space-y-6">
+          {/* Atrasadas (condicional) */}
+          {overdueMeetings.length > 0 && (
+            <Collapsible open={overdueOpen} onOpenChange={setOverdueOpen}>
+              <CollapsibleTrigger asChild>
+                <button
+                  type="button"
+                  className="flex items-center gap-2 text-base font-semibold text-warning hover:opacity-80 transition-opacity w-full text-left"
+                >
+                  <ChevronDown className={cn('w-4 h-4 transition-transform', overdueOpen && 'rotate-180')} />
+                  <AlertTriangle className="w-4 h-4" />
+                  Atrasadas ({overdueMeetings.length})
+                </button>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="mt-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {overdueMeetings.map(renderMeetingCard)}
+                </div>
+              </CollapsibleContent>
+            </Collapsible>
+          )}
+
+          {/* Hoje (SEMPRE visível) */}
+          <Collapsible open={todayOpen} onOpenChange={setTodayOpen}>
+            <CollapsibleTrigger asChild>
+              <button
+                type="button"
+                className="flex items-center gap-2 text-base font-semibold text-foreground hover:text-primary transition-colors w-full text-left"
+              >
+                <ChevronDown className={cn('w-4 h-4 text-muted-foreground transition-transform', todayOpen && 'rotate-180')} />
+                Hoje ({todayMeetings.length})
+              </button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="mt-3">
+              {todayMeetings.length === 0 ? (
+                renderTodayEmpty()
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {todayMeetings.map(renderMeetingCard)}
+                </div>
+              )}
+            </CollapsibleContent>
+          </Collapsible>
+
+          {/* Próximas Reuniões (SEMPRE visível) */}
+          <Collapsible open={upcomingOpen} onOpenChange={setUpcomingOpen}>
+            <CollapsibleTrigger asChild>
+              <button
+                type="button"
+                className="flex items-center gap-2 text-base font-semibold text-foreground hover:text-primary transition-colors w-full text-left"
+              >
+                <ChevronDown className={cn('w-4 h-4 text-muted-foreground transition-transform', upcomingOpen && 'rotate-180')} />
+                Próximas Reuniões ({upcomingMeetings.length})
+              </button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="mt-3">
+              {upcomingMeetings.length === 0 ? (
+                renderUpcomingEmpty()
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {upcomingMeetings.map(renderMeetingCard)}
+                </div>
+              )}
+            </CollapsibleContent>
+          </Collapsible>
+        </CollapsibleContent>
+      </Collapsible>
+
+      {/* ---- Reuniões Finalizadas em Aguardo ---- */}
       {myAwaiting.length > 0 && (
         <div className="space-y-4">
           <h2 className="text-lg font-semibold text-foreground flex items-center gap-2">
@@ -686,11 +794,11 @@ const ReuniaoUsuario = () => {
               <Card key={m.id} className="border-border bg-warning/5 border-warning/30">
                 <CardContent className="p-4 space-y-3">
                   <div className="flex items-center justify-between">
-                    <span className="text-sm font-medium text-foreground">{format(new Date(m.meeting_date + 'T00:00:00'), 'dd/MM/yyyy')}</span>
+                    <span className="text-sm font-medium text-foreground">{format(getMeetingDate(m.meeting_date), 'dd/MM/yyyy')}</span>
                     <Badge variant="secondary" className="bg-warning/20 text-warning">Aguardando Devolução</Badge>
                   </div>
                   {m.theme && <p className="text-xs text-primary font-medium">Tema: {m.theme}</p>}
-                  <div className="flex items-center gap-4 text-sm text-muted-foreground">
+                  <div className="flex items-center gap-4 text-sm text-muted-foreground flex-wrap">
                     <span className="flex items-center gap-1"><Clock className="w-3 h-3 text-white" /> {m.start_time} - {m.end_time}</span>
                     <span className="flex items-center gap-1"><MapPin className="w-3 h-3" /> {m.location}</span>
                   </div>
@@ -704,7 +812,7 @@ const ReuniaoUsuario = () => {
         </div>
       )}
 
-      {/* Finalized meetings history */}
+      {/* ---- Reuniões Finalizadas (histórico) ---- */}
       {myHistory.length > 0 && (() => {
         const filteredHistory = historySearch.trim()
           ? myHistory.filter(m => (m.theme || '').toLowerCase().includes(historySearch.trim().toLowerCase()))
@@ -735,11 +843,11 @@ const ReuniaoUsuario = () => {
                   <Card key={m.id} className="border-border bg-muted/20 opacity-70">
                     <CardContent className="p-4 space-y-3">
                       <div className="flex items-center justify-between">
-                        <span className="text-sm font-medium text-foreground">{format(new Date(m.meeting_date + 'T00:00:00'), 'dd/MM/yyyy')}</span>
+                        <span className="text-sm font-medium text-foreground">{format(getMeetingDate(m.meeting_date), 'dd/MM/yyyy')}</span>
                         <Badge variant="secondary">Devolvido</Badge>
                       </div>
                       {m.theme && <p className="text-xs text-primary font-medium">Tema: {m.theme}</p>}
-                      <div className="flex items-center gap-4 text-sm text-muted-foreground">
+                      <div className="flex items-center gap-4 text-sm text-muted-foreground flex-wrap">
                         <span className="flex items-center gap-1"><Clock className="w-3 h-3 text-white" /> {m.start_time} - {m.end_time}</span>
                         <span className="flex items-center gap-1"><MapPin className="w-3 h-3" /> {m.location}</span>
                       </div>
@@ -762,47 +870,7 @@ const ReuniaoUsuario = () => {
         );
       })()}
 
-      {/* All active meetings (only fixed locations) */}
-      <div className="space-y-4">
-        <h2 className="text-lg font-semibold text-foreground flex items-center gap-2">
-          <CalendarIcon className="w-5 h-5 text-primary" />
-          Reuniões em Aberto ({allActiveMeetings.length})
-        </h2>
-        {allActiveMeetings.length === 0 ? (
-          <p className="text-muted-foreground text-sm">Nenhuma reunião em aberto no momento.</p>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {allActiveMeetings.map(m => {
-              const overdue = isMeetingOverdue(m);
-              return (
-                <Card key={m.id} className={cn('border-border transition-all', overdue ? 'bg-warning/10 border-warning/50' : 'bg-card glow-card')}>
-                  <CardContent className="p-4 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm font-medium text-foreground flex items-center gap-2">
-                        {overdue && <AlertTriangle className="w-4 h-4 text-warning animate-pulse" />}
-                        {format(new Date(m.meeting_date + 'T00:00:00'), 'dd/MM/yyyy')}
-                      </span>
-                      <Badge variant="default">Em Uso</Badge>
-                    </div>
-                    {m.theme && <p className="text-xs text-primary font-medium">Tema: {m.theme}</p>}
-                    <div className="flex items-center gap-4 text-sm text-muted-foreground">
-                      <span className="flex items-center gap-1"><Clock className="w-3 h-3 text-white" /> {m.start_time} - {m.end_time}</span>
-                      <span className="flex items-center gap-1"><MapPin className="w-3 h-3" /> {m.location}</span>
-                    </div>
-                    {m.user_name && <p className="text-xs text-muted-foreground flex items-center gap-1"><User className="w-3 h-3" /> Solicitante: <span className="text-foreground font-medium">{m.user_name}</span></p>}
-                    {m.ramal && <p className="text-xs text-muted-foreground flex items-center gap-1"><Phone className="w-3 h-3" /> Ramal: <span className="text-foreground font-medium">{m.ramal}</span></p>}
-                    <div className="flex flex-wrap gap-1">
-                      {m.equipment.map(eq => <Badge key={eq} variant="outline" className="text-xs">{getEquipmentLabel(eq)}</Badge>)}
-                    </div>
-                  </CardContent>
-                </Card>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Edit Dialog */}
+      {/* ---- Dialog de Edição ---- */}
       <Dialog open={editDialogOpen} onOpenChange={setEditDialogOpen}>
         <DialogContent className="max-w-md">
           <DialogHeader><DialogTitle>Editar Reunião</DialogTitle></DialogHeader>
