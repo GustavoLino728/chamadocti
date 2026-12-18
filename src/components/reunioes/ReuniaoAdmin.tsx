@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -11,8 +11,13 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Calendar } from '@/components/ui/calendar';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Skeleton } from '@/components/ui/skeleton';
-import { CalendarIcon, Clock, MapPin, User, Package, Save, Filter, Edit, CheckCircle, AlertTriangle, Bell, Phone, Loader2, Search, ChevronLeft, ChevronRight } from 'lucide-react';
-import { format, isAfter } from 'date-fns';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import {
+  CalendarIcon, Clock, MapPin, User, Package, Save, Filter, Edit, CheckCircle,
+  AlertTriangle, Bell, Phone, Loader2, Search, ChevronLeft, ChevronRight,
+  ChevronDown, History,
+} from 'lucide-react';
+import { format, isAfter, isBefore, isSameDay, startOfToday, addDays } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
@@ -59,13 +64,14 @@ const EQUIPMENT_LABELS: Record<string, string> = {
 };
 
 const LOCATIONS = ['3° Andar', '2° Andar', 'Auditório', 'Outro Local'];
-
 const ADMIN_ITEMS_PER_PAGE = 12;
+
+const getMeetingDate = (dateStr: string) => new Date(dateStr + 'T00:00:00');
 
 const isMeetingOverdue = (meeting: MeetingWithDetails) => {
   if (meeting.status !== 'em_uso') return false;
   const now = new Date();
-  const meetingDate = new Date(meeting.meeting_date + 'T00:00:00');
+  const meetingDate = getMeetingDate(meeting.meeting_date);
   const [endH, endM] = meeting.end_time.split(':').map(Number);
   const endDateTime = new Date(meetingDate);
   endDateTime.setHours(endH, endM, 0, 0);
@@ -88,7 +94,6 @@ const ReuniaoAdmin = () => {
   const { toast } = useToast();
   const [meetings, setMeetings] = useState<MeetingWithDetails[]>([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [filter, setFilter] = useState<string>('todas');
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingWithDetails | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [newItemDesc, setNewItemDesc] = useState('');
@@ -98,6 +103,12 @@ const ReuniaoAdmin = () => {
   const [currentPage, setCurrentPage] = useState(1);
   const [inventoryEquipment, setInventoryEquipment] = useState<InventoryEquipment[]>([]);
   const [selectedEquipmentId, setSelectedEquipmentId] = useState('');
+
+  // Collapsibles
+  const [scheduledOpen, setScheduledOpen] = useState(true);
+  const [overdueOpen, setOverdueOpen] = useState(true);
+  const [todayOpen, setTodayOpen] = useState(true);
+  const [upcomingOpen, setUpcomingOpen] = useState(true);
 
   // Search filters
   const [searchDate, setSearchDate] = useState('');
@@ -173,19 +184,29 @@ const ReuniaoAdmin = () => {
     }
   };
 
-  const filteredMeetings = meetings.filter(m => {
-    if (filter === 'em_uso' && m.status !== 'em_uso') return false;
-    if (filter === 'devolvido' && m.status !== 'devolvido') return false;
-    if (filter === 'finalizado' && m.status !== 'finalizado') return false;
+  // ---- Filtros base (data/local/tema) aplicados a todas as seções ----
+  const baseFiltered = meetings.filter(m => {
     if (searchDate && m.meeting_date !== searchDate) return false;
     if (searchLocation !== 'all' && m.location !== searchLocation) return false;
     if (searchTheme && !(m.theme || '').toLowerCase().includes(searchTheme.toLowerCase())) return false;
     return true;
   });
 
-  const totalPages = Math.max(1, Math.ceil(filteredMeetings.length / ADMIN_ITEMS_PER_PAGE));
+  const activeMeetings   = baseFiltered.filter(m => m.status === 'em_uso');
+  const awaitingMeetings = baseFiltered.filter(m => m.status === 'finalizado');
+  const returnedMeetings = baseFiltered.filter(m => m.status === 'devolvido');
+
+  // ---- Agrupamento das agendadas ----
+  const today = startOfToday();
+  const tomorrow = addDays(today, 1);
+  const overdueMeetings  = activeMeetings.filter(m => isBefore(getMeetingDate(m.meeting_date), today));
+  const todayMeetings    = activeMeetings.filter(m => isSameDay(getMeetingDate(m.meeting_date), today));
+  const upcomingMeetings = activeMeetings.filter(m => isAfter(getMeetingDate(m.meeting_date), today));
+
+  // ---- Paginação (só no histórico devolvido) ----
+  const totalPages = Math.max(1, Math.ceil(returnedMeetings.length / ADMIN_ITEMS_PER_PAGE));
   const safePage = Math.min(currentPage, totalPages);
-  const paginatedMeetings = filteredMeetings.slice((safePage - 1) * ADMIN_ITEMS_PER_PAGE, safePage * ADMIN_ITEMS_PER_PAGE);
+  const paginatedReturned = returnedMeetings.slice((safePage - 1) * ADMIN_ITEMS_PER_PAGE, safePage * ADMIN_ITEMS_PER_PAGE);
 
   const handleStatusChange = async (meetingId: string, newStatus: string) => {
     setSavingStatus(true);
@@ -193,7 +214,6 @@ const ReuniaoAdmin = () => {
     if (error) {
       toast({ title: 'Erro ao atualizar status', variant: 'destructive' });
     } else {
-      // If status changed to devolvido, release all equipment linked to this meeting
       if (newStatus === 'devolvido') {
         await supabase.from('equipment_inventory')
           .update({ status: 'disponivel', current_meeting_id: null } as any)
@@ -233,7 +253,6 @@ const ReuniaoAdmin = () => {
   const handleAddItem = async () => {
     if (!selectedMeeting) return;
 
-    // If an inventory equipment is selected, use it
     if (selectedEquipmentId) {
       const eq = inventoryEquipment.find(e => e.id === selectedEquipmentId);
       if (!eq) return;
@@ -249,7 +268,6 @@ const ReuniaoAdmin = () => {
         return;
       }
 
-      // Mark equipment as loaned
       await supabase.from('equipment_inventory')
         .update({ status: 'em_emprestimo', current_meeting_id: selectedMeeting.id } as any)
         .eq('id', eq.id);
@@ -258,7 +276,6 @@ const ReuniaoAdmin = () => {
       setSelectedEquipmentId('');
       fetchInventory();
     } else if (newItemDesc.trim()) {
-      // Manual entry fallback
       const { error } = await supabase.from('meeting_admin_items').insert({
         meeting_id: selectedMeeting.id,
         description: newItemDesc.trim(),
@@ -284,7 +301,7 @@ const ReuniaoAdmin = () => {
 
   const openEditDialog = (meeting: MeetingWithDetails) => {
     setEditingMeeting(meeting);
-    setEditDate(new Date(meeting.meeting_date + 'T00:00:00'));
+    setEditDate(getMeetingDate(meeting.meeting_date));
     setEditStartTime(meeting.start_time); setEditEndTime(meeting.end_time); setEditLocation(meeting.location);
     setEditDialogOpen(true);
   };
@@ -311,6 +328,98 @@ const ReuniaoAdmin = () => {
 
   const finalizedCount = meetings.filter(m => m.status === 'finalizado').length;
 
+  // ---- Card único reutilizado em todas as seções ----
+  const renderMeetingCard = (m: MeetingWithDetails) => {
+    const overdue = isMeetingOverdue(m);
+    const isFinalized = m.status === 'finalizado';
+    return (
+      <Card key={m.id} className={cn(
+        'border-border cursor-pointer transition-all hover:-translate-y-1',
+        overdue ? 'bg-warning/10 border-warning/50' :
+        isFinalized ? 'bg-primary/5 border-primary/30' :
+        m.status === 'em_uso' ? 'bg-card glow-card' : 'bg-muted/20 opacity-70'
+      )} onClick={() => openDetail(m)}>
+        <CardContent className="p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-semibold text-foreground flex items-center gap-2">
+              {overdue && <AlertTriangle className="w-4 h-4 text-warning animate-pulse" />}
+              {isFinalized && <Bell className="w-4 h-4 text-primary animate-pulse" />}
+              {format(getMeetingDate(m.meeting_date), 'dd/MM/yyyy')}
+            </span>
+            <Badge variant={isFinalized || m.status === 'em_uso' ? 'default' : 'secondary'} className={isFinalized ? 'bg-primary' : ''}>
+              {isFinalized ? 'Finalizada' : m.status === 'em_uso' ? 'Em Uso' : 'Devolvido'}
+            </Badge>
+          </div>
+          {m.theme && <p className="text-xs text-primary font-medium truncate">Tema: {m.theme}</p>}
+          <div className="flex items-center gap-4 text-sm text-muted-foreground flex-wrap">
+            <span className="flex items-center gap-1"><Clock className="w-3 h-3 text-white" /> {m.start_time} - {m.end_time}</span>
+            <span className="flex items-center gap-1"><MapPin className="w-3 h-3" /> {m.location}</span>
+          </div>
+          <div className="flex items-center gap-1 text-sm text-muted-foreground"><User className="w-3 h-3" /><span>{m.user_name}</span></div>
+          {m.ramal && <p className="text-xs text-muted-foreground flex items-center gap-1"><Phone className="w-3 h-3" /> Ramal: {m.ramal}</p>}
+          <div className="flex flex-wrap gap-1">
+            {m.equipment.map(eq => <Badge key={eq} variant="outline" className="text-xs">{EQUIPMENT_LABELS[eq] || eq}</Badge>)}
+          </div>
+          {(m.status === 'em_uso' || m.status === 'finalizado') && (
+            <div className="flex gap-2 pt-2 border-t border-border" onClick={e => e.stopPropagation()}>
+              {m.status === 'em_uso' && (
+                <>
+                  <Button size="sm" variant="outline" onClick={() => openEditDialog(m)}><Edit className="w-3 h-3 mr-1" /> Editar</Button>
+                  <Button size="sm" variant="warning" onClick={() => handleFinalize(m.id)}><CheckCircle className="w-3 h-3 mr-1" /> Finalizar</Button>
+                </>
+              )}
+              {m.status === 'finalizado' && (
+                <Button size="sm" variant="default" onClick={() => handleStatusChange(m.id, 'devolvido')}>
+                  <CheckCircle className="w-3 h-3 mr-1" /> Confirmar Devolução
+                </Button>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    );
+  };
+
+  // ---- Estados vazios (Hoje / Próximas) ----
+  const renderTodayEmpty = () => (
+    <div className="rounded-lg border border-border bg-card p-6 flex items-center justify-between gap-6 flex-wrap">
+      <div className="space-y-1.5 min-w-0">
+        <p className="text-sm text-muted-foreground flex items-center gap-2">
+          <CalendarIcon className="w-4 h-4 text-primary" />
+          Reuniões de hoje
+        </p>
+        <p className="text-xl font-bold text-foreground">Nenhuma reunião hoje</p>
+        <p className="text-sm text-muted-foreground">Quando houver reuniões na data atual, elas aparecerão aqui com destaque visual.</p>
+      </div>
+      <div className="rounded-lg border border-border bg-secondary/30 px-4 py-2 text-right shrink-0">
+        <p className="text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">Hoje</p>
+        <p className="text-base font-bold text-foreground">{format(today, 'dd/MM/yyyy')}</p>
+      </div>
+    </div>
+  );
+
+  const renderUpcomingEmpty = () => (
+    <div className="rounded-lg border border-border bg-card p-6 space-y-4">
+      <div className="flex items-center justify-between gap-6 flex-wrap">
+        <div className="space-y-1.5 min-w-0">
+          <p className="text-sm text-muted-foreground flex items-center gap-2">
+            <CalendarIcon className="w-4 h-4 text-primary" />
+            Próximas reuniões
+          </p>
+          <p className="text-xl font-bold text-foreground">Nenhuma reunião futura cadastrada</p>
+          <p className="text-sm text-muted-foreground">Acompanhe os próximos compromissos já registrados, em ordem cronológica.</p>
+        </div>
+        <div className="rounded-lg border border-border bg-secondary/30 px-4 py-2 text-right shrink-0">
+          <p className="text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">A partir de</p>
+          <p className="text-base font-bold text-foreground">{format(tomorrow, 'dd/MM/yyyy')}</p>
+        </div>
+      </div>
+      <div className="rounded-lg border border-dashed border-border p-4">
+        <p className="text-sm text-muted-foreground">Cadastre uma reunião com data futura para que ela apareça neste quadro.</p>
+      </div>
+    </div>
+  );
+
   return (
     <div className="space-y-6">
       {finalizedCount > 0 && (
@@ -320,110 +429,145 @@ const ReuniaoAdmin = () => {
         </div>
       )}
 
-      {/* Filters */}
-      <div className="space-y-3">
-        <div className="flex items-center gap-3 flex-wrap">
-          <Filter className="w-4 h-4 text-muted-foreground" />
-          {[
-            { value: 'todas', label: 'Todas Reuniões' },
-            { value: 'em_uso', label: 'Em Uso' },
-            { value: 'finalizado', label: 'Finalizadas' },
-            { value: 'devolvido', label: 'Devolvido' },
-          ].map(f => (
-            <Button key={f.value} variant={filter === f.value ? 'default' : 'outline'} size="sm" onClick={() => { setFilter(f.value); setCurrentPage(1); }}>
-              {f.label}
-              {f.value === 'finalizado' && finalizedCount > 0 && (
-                <Badge variant="destructive" className="ml-1 h-5 w-5 p-0 flex items-center justify-center text-xs">{finalizedCount}</Badge>
-              )}
-            </Button>
-          ))}
-        </div>
-        <div className="flex flex-col md:flex-row gap-3">
-          <Input type="date" value={searchDate} onChange={(e) => { setSearchDate(e.target.value); setCurrentPage(1); }} className="w-full md:w-48 bg-secondary/50" placeholder="Data" />
-          <Select value={searchLocation} onValueChange={(v) => { setSearchLocation(v); setCurrentPage(1); }}>
-            <SelectTrigger className="w-full md:w-48 bg-secondary/50"><SelectValue placeholder="Local" /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">Todos os Locais</SelectItem>
-              {LOCATIONS.map(l => <SelectItem key={l} value={l}>{l}</SelectItem>)}
-            </SelectContent>
-          </Select>
-          <div className="relative flex-1 max-w-sm">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-            <Input placeholder="Buscar por tema..." value={searchTheme} onChange={(e) => { setSearchTheme(e.target.value); setCurrentPage(1); }} className="pl-10 bg-secondary/50" />
-          </div>
+      {/* Filters (data / local / tema) */}
+      <div className="flex items-center gap-3 flex-wrap">
+        <Filter className="w-4 h-4 text-muted-foreground" />
+        <Input type="date" value={searchDate} onChange={(e) => { setSearchDate(e.target.value); setCurrentPage(1); }} className="w-full md:w-48 bg-secondary/50" placeholder="Data" />
+        <Select value={searchLocation} onValueChange={(v) => { setSearchLocation(v); setCurrentPage(1); }}>
+          <SelectTrigger className="w-full md:w-48 bg-secondary/50"><SelectValue placeholder="Local" /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">Todos os Locais</SelectItem>
+            {LOCATIONS.map(l => <SelectItem key={l} value={l}>{l}</SelectItem>)}
+          </SelectContent>
+        </Select>
+        <div className="relative flex-1 max-w-sm">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+          <Input placeholder="Buscar por tema..." value={searchTheme} onChange={(e) => { setSearchTheme(e.target.value); setCurrentPage(1); }} className="pl-10 bg-secondary/50" />
         </div>
       </div>
 
-      {/* Cards */}
       {isLoading ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {Array.from({ length: 6 }).map((_, i) => <MeetingCardSkeleton key={i} />)}
         </div>
-      ) : paginatedMeetings.length === 0 ? (
-        <p className="text-muted-foreground text-sm">Nenhuma reunião encontrada.</p>
       ) : (
         <>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {paginatedMeetings.map(m => {
-              const overdue = isMeetingOverdue(m);
-              const isFinalized = m.status === 'finalizado';
-              return (
-                <Card key={m.id} className={cn(
-                  'border-border cursor-pointer transition-all hover:-translate-y-1',
-                  overdue ? 'bg-warning/10 border-warning/50' :
-                  isFinalized ? 'bg-primary/5 border-primary/30' :
-                  m.status === 'em_uso' ? 'bg-card glow-card' : 'bg-muted/20 opacity-50'
-                )} onClick={() => openDetail(m)}>
-                  <CardContent className="p-4 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm font-semibold text-foreground flex items-center gap-2">
-                        {overdue && <AlertTriangle className="w-4 h-4 text-warning animate-pulse" />}
-                        {isFinalized && <Bell className="w-4 h-4 text-primary animate-pulse" />}
-                        {format(new Date(m.meeting_date + 'T00:00:00'), 'dd/MM/yyyy')}
+          {/* ---- Reuniões Agendadas (collapsible) ---- */}
+          <Collapsible open={scheduledOpen} onOpenChange={setScheduledOpen}>
+            <CollapsibleTrigger asChild>
+              <button
+                type="button"
+                className="flex items-center gap-2 text-lg font-semibold text-foreground hover:text-primary transition-colors w-full text-left"
+              >
+                <ChevronDown className={cn('w-5 h-5 text-muted-foreground transition-transform', scheduledOpen && 'rotate-180')} />
+                <CalendarIcon className="w-5 h-5 text-primary" />
+                Reuniões Agendadas ({activeMeetings.length})
+              </button>
+            </CollapsibleTrigger>
+
+            <CollapsibleContent className="mt-4 space-y-6">
+              {/* Atrasadas */}
+              {overdueMeetings.length > 0 && (
+                <Collapsible open={overdueOpen} onOpenChange={setOverdueOpen}>
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex items-center gap-2 text-base font-semibold text-warning hover:opacity-80 transition-opacity w-full text-left"
+                    >
+                      <ChevronDown className={cn('w-4 h-4 transition-transform', overdueOpen && 'rotate-180')} />
+                      <AlertTriangle className="w-4 h-4" />
+                      Atrasadas ({overdueMeetings.length})
+                    </button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="mt-3">
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {overdueMeetings.map(renderMeetingCard)}
+                    </div>
+                  </CollapsibleContent>
+                </Collapsible>
+              )}
+
+              {/* Hoje (sempre visível) */}
+              <Collapsible open={todayOpen} onOpenChange={setTodayOpen}>
+                <CollapsibleTrigger asChild>
+                  <button
+                    type="button"
+                    className="flex items-center gap-2 text-base font-semibold text-foreground hover:text-primary transition-colors w-full text-left"
+                  >
+                    <ChevronDown className={cn('w-4 h-4 text-muted-foreground transition-transform', todayOpen && 'rotate-180')} />
+                    Hoje ({todayMeetings.length})
+                  </button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="mt-3">
+                  {todayMeetings.length === 0 ? renderTodayEmpty() : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {todayMeetings.map(renderMeetingCard)}
+                    </div>
+                  )}
+                </CollapsibleContent>
+              </Collapsible>
+
+              {/* Próximas Reuniões (sempre visível) */}
+              <Collapsible open={upcomingOpen} onOpenChange={setUpcomingOpen}>
+                <CollapsibleTrigger asChild>
+                  <button
+                    type="button"
+                    className="flex items-center gap-2 text-base font-semibold text-foreground hover:text-primary transition-colors w-full text-left"
+                  >
+                    <ChevronDown className={cn('w-4 h-4 text-muted-foreground transition-transform', upcomingOpen && 'rotate-180')} />
+                    Próximas Reuniões ({upcomingMeetings.length})
+                  </button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="mt-3">
+                  {upcomingMeetings.length === 0 ? renderUpcomingEmpty() : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {upcomingMeetings.map(renderMeetingCard)}
+                    </div>
+                  )}
+                </CollapsibleContent>
+              </Collapsible>
+            </CollapsibleContent>
+          </Collapsible>
+
+          {/* ---- Reuniões Finalizadas em Aguardo (finalizado) ---- */}
+          {awaitingMeetings.length > 0 && (
+            <div className="space-y-4">
+              <h2 className="text-lg font-semibold text-foreground flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-warning" />
+                Reuniões Finalizadas em Aguardo ({awaitingMeetings.length})
+              </h2>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {awaitingMeetings.map(renderMeetingCard)}
+              </div>
+            </div>
+          )}
+
+          {/* ---- Reuniões Finalizadas (devolvido) ---- */}
+          {returnedMeetings.length > 0 && (
+            <div className="space-y-4">
+              <h2 className="text-lg font-semibold text-foreground flex items-center gap-2">
+                <History className="w-5 h-5 text-muted-foreground" />
+                Reuniões Finalizadas ({returnedMeetings.length})
+              </h2>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {paginatedReturned.map(renderMeetingCard)}
+              </div>
+              {totalPages > 1 && (
+                <div className="flex items-center justify-center gap-2 pt-4">
+                  <Button variant="outline" size="sm" disabled={safePage <= 1} onClick={() => setCurrentPage(safePage - 1)}><ChevronLeft className="w-4 h-4" /></Button>
+                  {Array.from({ length: totalPages }, (_, i) => i + 1).filter(p => totalPages <= 7 || p === 1 || p === totalPages || Math.abs(p - safePage) <= 1).map((page, idx, arr) => {
+                    const showEllipsis = idx > 0 && page - arr[idx - 1] > 1;
+                    return (
+                      <span key={page} className="flex items-center gap-1">
+                        {showEllipsis && <span className="px-2 text-muted-foreground">...</span>}
+                        <Button variant={safePage === page ? 'default' : 'outline'} size="sm" className="w-8 h-8 p-0" onClick={() => setCurrentPage(page)}>{page}</Button>
                       </span>
-                      <Badge variant={isFinalized ? 'default' : m.status === 'em_uso' ? 'default' : 'secondary'} className={isFinalized ? 'bg-primary' : ''}>
-                        {isFinalized ? 'Finalizada' : m.status === 'em_uso' ? 'Em Uso' : 'Devolvido'}
-                      </Badge>
-                    </div>
-                    {m.theme && <p className="text-xs text-primary font-medium truncate">Tema: {m.theme}</p>}
-                    <div className="flex items-center gap-4 text-sm text-muted-foreground">
-                      <span className="flex items-center gap-1"><Clock className="w-3 h-3 text-white" /> {m.start_time} - {m.end_time}</span>
-                      <span className="flex items-center gap-1"><MapPin className="w-3 h-3" /> {m.location}</span>
-                    </div>
-                    <div className="flex items-center gap-1 text-sm text-muted-foreground"><User className="w-3 h-3" /><span>{m.user_name}</span></div>
-                    {m.ramal && <p className="text-xs text-muted-foreground flex items-center gap-1"><Phone className="w-3 h-3" /> Ramal: {m.ramal}</p>}
-                    <div className="flex flex-wrap gap-1">
-                      {m.equipment.map(eq => <Badge key={eq} variant="outline" className="text-xs">{EQUIPMENT_LABELS[eq] || eq}</Badge>)}
-                    </div>
-                    {(m.status === 'em_uso' || m.status === 'finalizado') && (
-                      <div className="flex gap-2 pt-2 border-t border-border" onClick={e => e.stopPropagation()}>
-                        {m.status === 'em_uso' && (
-                          <>
-                            <Button size="sm" variant="outline" onClick={() => openEditDialog(m)}><Edit className="w-3 h-3 mr-1" /> Editar</Button>
-                            <Button size="sm" variant="warning" onClick={() => handleFinalize(m.id)}><CheckCircle className="w-3 h-3 mr-1" /> Finalizar</Button>
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </CardContent>
-                </Card>
-              );
-            })}
-          </div>
-          {totalPages > 1 && (
-            <div className="flex items-center justify-center gap-2 pt-4">
-              <Button variant="outline" size="sm" disabled={safePage <= 1} onClick={() => setCurrentPage(safePage - 1)}><ChevronLeft className="w-4 h-4" /></Button>
-              {Array.from({ length: totalPages }, (_, i) => i + 1).filter(p => totalPages <= 7 || p === 1 || p === totalPages || Math.abs(p - safePage) <= 1).map((page, idx, arr) => {
-                const showEllipsis = idx > 0 && page - arr[idx - 1] > 1;
-                return (
-                  <span key={page} className="flex items-center gap-1">
-                    {showEllipsis && <span className="px-2 text-muted-foreground">...</span>}
-                    <Button variant={safePage === page ? 'default' : 'outline'} size="sm" className="w-8 h-8 p-0" onClick={() => setCurrentPage(page)}>{page}</Button>
-                  </span>
-                );
-              })}
-              <Button variant="outline" size="sm" disabled={safePage >= totalPages} onClick={() => setCurrentPage(safePage + 1)}><ChevronRight className="w-4 h-4" /></Button>
-              <span className="text-sm text-muted-foreground ml-2">{filteredMeetings.length} reunião(ões)</span>
+                    );
+                  })}
+                  <Button variant="outline" size="sm" disabled={safePage >= totalPages} onClick={() => setCurrentPage(safePage + 1)}><ChevronRight className="w-4 h-4" /></Button>
+                  <span className="text-sm text-muted-foreground ml-2">{returnedMeetings.length} reunião(ões)</span>
+                </div>
+              )}
             </div>
           )}
         </>
@@ -436,7 +580,7 @@ const ReuniaoAdmin = () => {
           {selectedMeeting && (
             <div className="space-y-4">
               <div className="grid grid-cols-2 gap-3 text-sm">
-                <div><span className="text-muted-foreground">Data:</span><p className="font-medium text-foreground">{format(new Date(selectedMeeting.meeting_date + 'T00:00:00'), 'dd/MM/yyyy')}</p></div>
+                <div><span className="text-muted-foreground">Data:</span><p className="font-medium text-foreground">{format(getMeetingDate(selectedMeeting.meeting_date), 'dd/MM/yyyy')}</p></div>
                 <div><span className="text-muted-foreground">Horário:</span><p className="font-medium text-foreground">{selectedMeeting.start_time} - {selectedMeeting.end_time}</p></div>
                 <div><span className="text-muted-foreground">Local:</span><p className="font-medium text-foreground">{selectedMeeting.location}</p></div>
                 <div><span className="text-muted-foreground">Solicitante:</span><p className="font-medium text-foreground">{selectedMeeting.user_name}</p></div>
@@ -482,8 +626,7 @@ const ReuniaoAdmin = () => {
 
               <div className="space-y-3 border-t border-border pt-4">
                 <h4 className="text-sm font-semibold text-foreground flex items-center gap-2"><Package className="w-4 h-4 text-primary" /> Cadastrar Equipamento Emprestado</h4>
-                
-                {/* Select from inventory */}
+
                 <div className="space-y-2">
                   <Label className="text-xs">Selecionar do Inventário</Label>
                   <div className="flex gap-2">
@@ -504,7 +647,6 @@ const ReuniaoAdmin = () => {
                   </div>
                 </div>
 
-                {/* Manual entry */}
                 <div className="space-y-2">
                   <Label className="text-xs text-muted-foreground">Ou cadastro manual:</Label>
                   <div className="grid grid-cols-3 gap-2">
